@@ -79,28 +79,47 @@ description: |-
 - Python：`try/except`
 - 出错时返回空结构，不要直接崩
 
-### 6) 必须打日志
+### 6) 必须打日志（用户强制要求：所有脚本都要在宿主面板出日志）
+
+> **🔴 最高优先级（2026-11-28 用户明确要求）：后面所有的脚本都必须出日志，方便诊断。**
+> 宿主调试面板**只采集 `OmniBox.log(level, message)`**（JS 见 `references/javascript-sdk.md:75-100`，
+> Python 见 `references/python-sdk.md:69`）。日志函数若只写 `process.stderr.write` / `console.log`
+> 而从不调用 `OmniBox.log`，宿主面板会一条日志都看不到——用户表现为「运行时不跑日志」。
+> 因此：**新写或修改任何脚本时，主链路日志必须调用 `OmniBox.log`，禁止只写 stderr/stdout。**
+
+- **唯一能进宿主面板的日志 API**：`OmniBox.log(level, message)` / `await OmniBox.log(...)`（level=`info`/`warn`/`error`）。Python 用 `await OmniBox.log(...)`。
+- **stdout 绝对不能写**：runner 用 stdout 传 JSON 响应，`console.log` / `process.stdout.write` / 逃逸异常字符串都会污染响应（见教训 #31 `json: cannot unmarshal string...`）。
+- **推荐双写模式**（宿主面板 + 本地终端都能看，且零 stdout 污染，红果短剧.js v2.4.5 / 洛雪.js 已验证）：
+  ```js
+  async function log(level, message) {
+    try { process.stderr.write(`[${level}] ${message}\n`); } catch (_) {}
+    if (OmniBox && typeof OmniBox.log === 'function') {
+      try { Promise.resolve(OmniBox.log(level, message)).catch(() => {}); } catch (_) {}
+    }
+  }
+  ```
+  主链路 `await log(...)`；**handler 返回后才触发的异步回调**（预热、定时清扫）用纯 stderr 的
+  `logStderr()`，不走 `OmniBox.log`，避免时序污染。fire-and-forget 不 await，宿主 log 卡死也不拖 handler。
+- **兜底不能牺牲宿主日志**：为规避 stdout 污染而「全局禁用 OmniBox.log」是错误做法（教训 #44），
+  应在主链路同步边界内 await log 或用 playSafe 兜底。
+- **本地调试 fallback**（模块缺失时用，仅本地/单测，生产仍用正式 SDK）：示例见下方，**fallback 也必须写 stderr，不要用 console.log**。
 
 > **文件修改纪律**：在处理用户请求时，仅对用户明确指定的目标脚本文件进行修改。如果在同一会话中意外修改了其它脚本，请立即使用 `git checkout -- <other_file>` 恢复原始状态并在回复中说明已回滚。此规则防止误编辑导致 PR 内容混乱，也满足用户对精准、最小化改动的期待。
 
-> **新增**：在本地调试时，如果 `omnibox_sdk` 或 `spider_runner` 模块缺失，脚本会自动使用 fallback logger/runner 防止因模块未找到而直接崩溃。该 fallback 仅用于本地开发或单元测试，生产环境仍需确保依赖完整。
-
-> **示例**（已在 `歪比巴卜.js` 中实现）：
->
+> **示例**（fallback 写 stderr，不污染 stdout）：
 > ```js
 > let OmniBox;
 > try { OmniBox = require('omnibox_sdk'); }
-> catch (_) { OmniBox = { log(l,m){ console.log(`[${l}] ${m}`); } };
+> catch (_) { OmniBox = { log(l, m) { try { process.stderr.write(`[${l}] ${m}\n`); } catch (_) {} } }; }
 > let runner;
 > try { runner = require('spider_runner'); }
-> catch (_) { runner = { run(){ } };
+> catch (_) { runner = { run() {} }; }
 > ```
->
-> 该 fallback 保证所有 `OmniBox.log` 调用仍能输出日志，且脚本能够正常加载并执行 `node --check`。
+> 该 fallback 保证模块缺失时脚本仍能加载并执行 `node --check`，且不会往 stdout 写任何东西。
 
 - 记录入口参数、关键请求 URL、返回数量及错误原因。
-- 日志等级使用 `info`、`error`，统一前缀 `[wbbb][<method>]`（示例见 `detail`）
-- 在 `detail`、`search`、`play` 等关键路径均已加入日志。
+- 日志等级使用 `info`、`warn`、`error`，统一前缀 `[脚本名][<method>]`（如 `[hg][detail]`、`[lxyy][play]`）。
+- 在 `home`、`category`、`detail`、`search`、`play` 等关键路径均已加入日志，且**每个入口都调用 `OmniBox.log`**（或有等价的双写 `log()`）。
 至少记录：
 - 入口参数
 - 请求 URL / 关键分支
@@ -622,6 +641,12 @@ try {
   3. `cherry-pick` 只属于这次修复的提交
   4. 用该专用分支发独立 PR
 - 某个修复 PR 合并后，如果后续仍以 `openclaw` 作为默认开发分支，下一轮开发前应尽快把最新 `main` 同步回 `openclaw`，避免分支漂移和 cherry-pick 噪音。
+- **OmniBox-Spider 仓库（f1161291/OmniBox-Spider）的 GitHub 直连不稳定，推送必须走加速隧道**：
+  - 首选 `https://js.xiray.cc.cd`（用户 2026-11-26 提供并实测，读/写都稳定）
+  - 备选 `https://js.crash.cc.cd`、`https://js.fizz.de5.net`、`https://js.xiray.de5.net`
+  - 兜底 `https://gh-proxy.com`（偶发 `commit_refs_rules` 拒绝，不推荐）
+  - 用法：`git remote set-url origin "https://js.xiray.cc.cd/https://github.com/f1161291/OmniBox-Spider.git"` → `git push origin main` → 还原 remote 为直连地址
+  - 详见 `references/lessons-learned.md` #28。
 
 ## 交付风格
 
